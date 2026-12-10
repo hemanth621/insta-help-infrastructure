@@ -1,0 +1,2 @@
+admin_cidr = "203.0.113.10/32" # REPLACE with your actual public IP
+cluster_version = "1.34" # Verify standard support and availability before applying
