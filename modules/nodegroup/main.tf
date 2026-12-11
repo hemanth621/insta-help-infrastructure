@@ -3,7 +3,7 @@ resource "aws_eks_node_group" "this" {
   node_group_name = "general"
   node_role_arn = var.role_arn
   subnet_ids = var.subnets
-  instance_types = ["t3.large"]
+  instance_types = ["t3.small"]
   ami_type = "AL2023_x86_64_STANDARD"
   disk_size = 30
   scaling_config {

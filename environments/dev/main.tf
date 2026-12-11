@@ -22,7 +22,7 @@ module "nodegroup" {
   role_arn = module.iam.node_role_arn
   subnets = module.vpc.private_subnets
   depends_on = [module.iam, module.vpc]
-}
+  }
 module "security_groups" {
   source = "../../modules/security-groups"
   name = local.name
