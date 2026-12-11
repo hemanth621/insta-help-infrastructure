@@ -1,55 +1,245 @@
-name: Insta Help Terraform
+name: Terraform Infrastructure
+
+# PR to main          -> fmt, validate, plan (no apply)
+# Push/merge to main  -> plan -> manual approval -> apply the saved plan
+# Manual dispatch     -> plan | apply | destroy (destroy: typed confirmation,
+#                        plan preview, then manual approval)
+
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'envs/dev/**'
+      - 'modules/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'envs/dev/**'
+      - 'modules/**'
   workflow_dispatch:
     inputs:
-      operation:
-        type: choice
-        options: [plan, apply, destroy-plan]
-        default: plan
+      action:
+        description: 'Terraform action'
         required: true
+        default: 'plan'
+        type: choice
+        options: [plan, apply, destroy]
+      confirm_destroy:
+        description: 'Type "destroy" to confirm (required when action=destroy)'
+        required: false
+        default: ''
+
 permissions:
   contents: read
-  id-token: write
-concurrency:
-  group: insta-help-dev
-  cancel-in-progress: false
+  id-token: write   # required for OIDC login to AWS
+
 env:
+  TF_VERSION: '1.15.6'
   TF_IN_AUTOMATION: 'true'
   TF_INPUT: 'false'
-  TF_VAR_region: ${{ vars.AWS_REGION }}
-  TF_VAR_admin_cidr: ${{ vars.ADMIN_CIDR }}
-  TF_VAR_cluster_version: ${{ vars.EKS_VERSION }}
-  STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+
+# One run per ref at a time. Never cancel a running Terraform job.
+# Cross-ref safety comes from the S3 state lock + -lock-timeout.
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  terraform:
-    if: github.ref == 'refs/heads/main'
+  # ── Plan (PRs, pushes, manual plan/apply) ────────────────────────────────
+  plan:
+    name: Terraform Plan
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    # Skip when the manual run is a destroy (it has its own preview job)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.action == 'destroy') }}
     defaults:
       run:
-        working-directory: environments/dev
+        working-directory: envs/dev
+    env:
+      TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+      TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+      TF_VAR_github_org: ${{ vars.GH_ORG }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.12.2
-          terraform_wrapper: false
-      - name: Init
-        run: |
-          test -n "$STATE_BUCKET"
-          terraform init -backend-config="bucket=$STATE_BUCKET" -backend-config="key=dev/terraform.tfstate" -backend-config="region=$TF_VAR_region" -backend-config="use_lockfile=true" -backend-config="encrypt=true"
-      - name: Validate
-        run: terraform validate
-      - name: Plan
-        if: inputs.operation != 'destroy-plan'
+
+      # Run from repo root so modules/ is checked too
+      - name: Terraform fmt check
+        working-directory: .
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+      - name: Terraform plan
         run: terraform plan -lock-timeout=5m -no-color -out=tfplan
-      - name: Apply
-        if: inputs.operation == 'apply'
+
+      - name: Show plan in job summary
+        run: |
+          {
+            echo '### Terraform plan'
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # PRs only need the review; the artifact is for the apply job
+      - name: Upload plan file
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v6
+        with:
+          name: tfplan
+          path: envs/dev/tfplan
+          retention-days: 1
+
+  # ── Apply (push to main, or manual apply on main) ────────────────────────
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs: plan
+    if: |
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.action == 'apply')
+      )
+    environment: dev   # pauses for required-reviewer approval
+    defaults:
+      run:
+        working-directory: envs/dev
+    env:
+      TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+      TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+      TF_VAR_github_org: ${{ vars.GH_ORG }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Download plan file
+        uses: actions/download-artifact@v7
+        with:
+          name: tfplan
+          path: envs/dev
+
+      # Applies exactly the plan that was planned, nothing newer
+      - name: Terraform apply
         run: terraform apply -lock-timeout=5m -no-color tfplan
-      - name: Destroy preview
-        if: inputs.operation == 'destroy-plan'
-        run: terraform plan -destroy -lock-timeout=5m -no-color
+
+  # ── Destroy preview (manual, typed confirmation, no approval needed) ─────
+  destroy-plan:
+    name: Terraform Destroy Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    if: |
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.action == 'destroy' &&
+      inputs.confirm_destroy == 'destroy'
+    defaults:
+      run:
+        working-directory: envs/dev
+    env:
+      TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+      TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+      TF_VAR_github_org: ${{ vars.GH_ORG }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Terraform plan -destroy
+        run: terraform plan -destroy -lock-timeout=5m -no-color -out=destroy.tfplan
+
+      - name: Show destroy plan in job summary
+        run: |
+          {
+            echo '### Terraform destroy plan'
+            echo '```'
+            terraform show -no-color destroy.tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload destroy plan
+        uses: actions/upload-artifact@v6
+        with:
+          name: destroy-tfplan
+          path: envs/dev/destroy.tfplan
+          retention-days: 1
+
+  # ── Destroy (approval required, runs the reviewed destroy plan) ──────────
+  destroy:
+    name: Terraform Destroy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs: destroy-plan
+    environment: dev   # pauses for required-reviewer approval
+    defaults:
+      run:
+        working-directory: envs/dev
+    env:
+      TF_VAR_db_password: ${{ secrets.DEV_DB_PASSWORD }}
+      TF_VAR_jwt_secret: ${{ secrets.DEV_JWT_SECRET }}
+      TF_VAR_github_org: ${{ vars.GH_ORG }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Terraform init
+        run: terraform init
+
+      - name: Download destroy plan
+        uses: actions/download-artifact@v7
+        with:
+          name: destroy-tfplan
+          path: envs/dev
+
+      - name: Terraform destroy
+        run: terraform apply -lock-timeout=5m -no-color destroy.tfplan
