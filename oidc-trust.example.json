@@ -1,1 +1,24 @@
-{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"token.actions.githubusercontent.com:aud":"sts.amazonaws.com","token.actions.githubusercontent.com:sub":"repo:GITHUB_OWNER/insta-help-infrastructure:ref:refs/heads/main"}}}]}
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::125162420103:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com"
+        },
+        "StringLike": {
+          "token.actions.githubusercontent.com:sub": [
+            "repo:hemanth621/insta-help-infrastructure:ref:refs/heads/main",
+            "repo:hemanth621/insta-help-infrastructure:environment:dev",
+            "repo:hemanth621/insta-help-infrastructure:pull_request"
+          ]
+        }
+      }
+    }
+  ]
+}
