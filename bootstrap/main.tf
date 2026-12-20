@@ -14,9 +14,6 @@ variable "region" {
   type    = string
   default = "ap-south-1"
 }
-
-
-
 data "aws_caller_identity" "current" {}
 resource "aws_s3_bucket" "state" {
   bucket = "insta-help-tfstate-${data.aws_caller_identity.current.account_id}-${var.region}"
