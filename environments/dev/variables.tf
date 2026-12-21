@@ -11,5 +11,5 @@ variable "admin_cidr" {
 variable "cluster_version" {
   type        = string
   description = "EKS Kubernetes version"
-  default     = "1.31"
+  default     = "1.32"
 }
