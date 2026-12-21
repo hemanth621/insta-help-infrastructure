@@ -30,8 +30,17 @@ module "eks" {
   cluster_endpoint_private_access          = true
   cluster_endpoint_public_access_cidrs     = [var.admin_cidr]
   enable_cluster_creator_admin_permissions = true
-  vpc_id                                   = module.vpc.vpc_id
-  subnet_ids                               = module.vpc.private_subnets
+
+  access_entries = {
+    venky = {
+      principal_arn     = "arn:aws:iam::125162420103:user/venky"
+      type              = "STANDARD"
+      kubernetes_groups = ["insta-help-observers"]
+    }
+  }
+
+  vpc_id     = module.vpc.vpc_id
+  subnet_ids = module.vpc.private_subnets
   cluster_addons = {
     coredns                = {}
     kube-proxy             = {}
@@ -85,3 +94,4 @@ resource "aws_secretsmanager_secret" "application" {
   recovery_window_in_days = 7
   tags                    = local.tags
 }
+
