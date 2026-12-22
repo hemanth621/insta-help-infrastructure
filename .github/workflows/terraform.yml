@@ -15,9 +15,13 @@ on:
     inputs:
       operation:
         type: choice
-        options: [plan, apply, destroy-plan]
+        options: [plan, apply, destroy-plan, destroy]
         default: plan
         required: true
+      confirm_destroy:
+        description: 'Type "destroy" to confirm (only for operation=destroy)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -45,15 +49,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # TEMPORARY: remove after the login works
-      - name: Debug OIDC claims
+      - name: Check destroy confirmation
+        if: inputs.operation == 'destroy' && inputs.confirm_destroy != 'destroy'
         run: |
-          TOKEN=$(curl -s -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
-          echo "$TOKEN" | cut -d. -f2 | python3 -c "import sys,base64,json;s=sys.stdin.read().strip();s+='='*(-len(s)%4);d=json.loads(base64.urlsafe_b64decode(s));print({k:d[k] for k in ['sub','aud','iss']})"
-
-      # TEMPORARY: brackets reveal hidden spaces
-      - name: Debug role ARN
-        run: echo "[${{ vars.AWS_ROLE_ARN }}] [${{ vars.AWS_REGION }}]"
+          echo "::error::Type 'destroy' in confirm_destroy"
+          exit 1
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -82,25 +82,33 @@ jobs:
         run: terraform validate
 
       - name: Plan
-        if: inputs.operation != 'destroy-plan'
+        if: inputs.operation != 'destroy-plan' && inputs.operation != 'destroy'
         run: terraform plan -lock-timeout=5m -no-color -out=tfplan
 
-      - name: Destroy preview
-        if: inputs.operation == 'destroy-plan'
-        run: terraform plan -destroy -lock-timeout=5m -no-color
+      - name: Destroy plan
+        if: inputs.operation == 'destroy-plan' || inputs.operation == 'destroy'
+        run: terraform plan -destroy -lock-timeout=5m -no-color -out=destroy.tfplan
 
       - name: Upload plan
-        if: inputs.operation == 'apply'
+        if: github.event_name == 'push' || inputs.operation == 'apply'
         uses: actions/upload-artifact@v4
         with:
           name: tfplan
           path: environments/dev/tfplan
           retention-days: 1
 
+      - name: Upload destroy plan
+        if: inputs.operation == 'destroy'
+        uses: actions/upload-artifact@v4
+        with:
+          name: destroy-tfplan
+          path: environments/dev/destroy.tfplan
+          retention-days: 1
+
   apply:
     name: Terraform Apply
     needs: plan
-    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     environment: dev
@@ -137,3 +145,44 @@ jobs:
 
       - name: Apply
         run: terraform apply -lock-timeout=5m -no-color tfplan
+
+  destroy:
+    name: Terraform Destroy
+    needs: plan
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && inputs.confirm_destroy == 'destroy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev
+    defaults:
+      run:
+        working-directory: environments/dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.12.2
+          terraform_wrapper: false
+
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="key=dev/terraform.tfstate" \
+            -backend-config="region=$TF_VAR_region" \
+            -backend-config="use_lockfile=true" \
+            -backend-config="encrypt=true"
+
+      - name: Download destroy plan
+        uses: actions/download-artifact@v4
+        with:
+          name: destroy-tfplan
+          path: environments/dev
+
+      - name: Destroy
+        run: terraform apply -lock-timeout=5m -no-color destroy.tfplan
