@@ -39,7 +39,7 @@ resource "aws_ecr_repository" "service" {
   encryption_configuration { encryption_type = "AES256" }
   image_scanning_configuration { scan_on_push = true }
   tags = local.tags
-  lifecycle { prevent_destroy = true }
+  lifecycle { prevent_destroy = false }
 }
 resource "aws_ecr_lifecycle_policy" "untagged" {
   for_each   = aws_ecr_repository.service
