@@ -32,21 +32,21 @@ module "eks" {
   enable_cluster_creator_admin_permissions = true
 
   access_entries = {
-  venky = {
-    principal_arn = "arn:aws:iam::125162420103:user/venky"
-    type          = "STANDARD"
+    venky = {
+      principal_arn = "arn:aws:iam::125162420103:user/venky"
+      type          = "STANDARD"
 
-    policy_associations = {
-      cluster_admin = {
-        policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+      policy_associations = {
+        cluster_admin = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
 
-        access_scope = {
-          type = "cluster"
+          access_scope = {
+            type = "cluster"
+          }
         }
       }
     }
   }
-}
 
   vpc_id     = module.vpc.vpc_id
   subnet_ids = module.vpc.private_subnets
