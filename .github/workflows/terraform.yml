@@ -81,6 +81,29 @@ jobs:
       - name: Validate
         run: terraform validate
 
+
+      - uses: azure/setup-helm@v4
+        if: github.event_name == 'pull_request'
+        with:
+          version: v3.19.0
+
+      - name: Check verification script and render pinned add-on charts
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          bash -n verify-platform.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, subprocess
+          for filename in ['secrets-csi.tf', 'ascp.tf', 'external-dns.tf', 'argocd.tf']:
+              fields = dict(re.findall(r'^  (name|repository|chart|version|namespace) += "([^"\n]+)"', Path(filename).read_text(), re.M))
+              print('Rendering', fields['chart'], fields['version'], flush=True)
+              args = ['helm', 'template', fields['name'], fields['chart'], '--repo', fields['repository'], '--version', fields['version'], '--namespace', fields['namespace'], '--kube-version', '1.32.0']
+              if filename == 'ascp.tf':
+                  args.extend(['--set', 'secrets-store-csi-driver.install=false'])
+              subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+          PY
+
       - name: Plan
         if: inputs.operation != 'destroy-plan' && inputs.operation != 'destroy'
         run: terraform plan -lock-timeout=5m -no-color -out=tfplan
@@ -145,6 +168,18 @@ jobs:
 
       - name: Apply
         run: terraform apply -lock-timeout=5m -no-color tfplan
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.32.9
+
+      - name: Verify EKS platform after apply
+        timeout-minutes: 20
+        run: bash verify-platform.sh
 
   destroy:
     name: Terraform Destroy
