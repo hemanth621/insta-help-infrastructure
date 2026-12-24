@@ -85,6 +85,36 @@ jobs:
         if: inputs.operation != 'destroy-plan' && inputs.operation != 'destroy'
         run: terraform plan -lock-timeout=5m -no-color -out=tfplan
 
+      - uses: azure/setup-helm@v4
+        if: github.event_name == 'pull_request'
+        with:
+          version: v3.19.0
+
+      - name: Check verification script and render planned add-on values
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          bash -n verify-platform.sh
+          python3 - <<'PY'
+          import json, subprocess
+          plan = json.loads(subprocess.check_output(['terraform', 'show', '-json', 'tfplan']))
+          releases = {'secrets_csi', 'ascp', 'external_dns', 'argocd'}
+          checked = set()
+          for item in plan['planned_values']['root_module']['resources']:
+              if item['type'] != 'helm_release' or item['name'] not in releases:
+                  continue
+              v = item['values']
+              print('Rendering', v['chart'], v['version'], flush=True)
+              values, = v['values']
+              args = ['helm', 'template', v['name'], v['chart'], '--repo', v['repository'], '--version', v['version'], '--namespace', v['namespace'], '--kube-version', '1.32.0', '--values', '-']
+              subprocess.run(args, input=values, text=True, check=True, stdout=subprocess.DEVNULL)
+              checked.add(item['name'])
+          if plan['planned_values']['outputs']['platform_verification']['value']['dns'] is False:
+              releases.remove('external_dns')
+          if checked != releases:
+              raise SystemExit('Missing add-on renders: ' + str(releases - checked))
+          PY
+
       - name: Destroy plan
         if: inputs.operation == 'destroy-plan' || inputs.operation == 'destroy'
         run: terraform plan -destroy -lock-timeout=5m -no-color -out=destroy.tfplan
@@ -145,6 +175,18 @@ jobs:
 
       - name: Apply
         run: terraform apply -lock-timeout=5m -no-color tfplan
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.32.9
+
+      - name: Verify EKS platform after apply
+        timeout-minutes: 20
+        run: bash verify-platform.sh
 
   destroy:
     name: Terraform Destroy
