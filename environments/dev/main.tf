@@ -1,5 +1,5 @@
 locals {
-  name = "insta-help-hema"
+  name = "insta-help-dev"
   tags = { Project = "insta-help", Environment = "dev", ManagedBy = "Terraform" }
 }
 data "aws_availability_zones" "available" { state = "available" }
