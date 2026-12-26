@@ -6,16 +6,26 @@ on:
     paths:
       - 'environments/dev/**'
       - '.github/workflows/**'
+
   pull_request:
     branches: [main]
     paths:
       - 'environments/dev/**'
       - '.github/workflows/**'
+
   workflow_dispatch:
     inputs:
       operation:
+        description: Terraform operation
         type: choice
+feature/auto-apply
+        options:
+          - plan
+          - apply
+          - destroy-plan
+
         options: [plan, apply, destroy-plan, destroy]
+main
         default: plan
         required: true
       confirm_destroy:
@@ -40,37 +50,48 @@ env:
 jobs:
   plan:
     name: Terraform Plan
+
     if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
+
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     defaults:
       run:
         working-directory: environments/dev
+
+feature/auto-apply
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Check destroy confirmation
         if: inputs.operation == 'destroy' && inputs.confirm_destroy != 'destroy'
         run: |
           echo "::error::Type 'destroy' in confirm_destroy"
           exit 1
+main
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.12.2
           terraform_wrapper: false
 
-      - name: Format check
+      - name: Terraform Format Check
         run: terraform fmt -check -recursive
 
-      - name: Init
+      - name: Terraform Init
         run: |
           test -n "$STATE_BUCKET"
+          test -n "$TF_VAR_region"
+
           terraform init \
             -backend-config="bucket=$STATE_BUCKET" \
             -backend-config="key=dev/terraform.tfstate" \
@@ -78,8 +99,31 @@ jobs:
             -backend-config="use_lockfile=true" \
             -backend-config="encrypt=true"
 
-      - name: Validate
+      - name: Terraform Validate
         run: terraform validate
+
+feature/auto-apply
+      - name: Terraform Plan
+        if: inputs.operation != 'destroy-plan'
+        run: |
+          terraform plan \
+            -lock-timeout=5m \
+            -no-color \
+            -out=tfplan
+
+          test -s tfplan
+          ls -lh tfplan
+
+      - name: Terraform Destroy Preview
+        if: inputs.operation == 'destroy-plan'
+        run: |
+          terraform plan \
+            -destroy \
+            -lock-timeout=5m \
+            -no-color
+
+      - name: Upload Terraform Plan
+        if: github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
 
       - name: Plan
         if: inputs.operation != 'destroy-plan' && inputs.operation != 'destroy'
@@ -121,11 +165,14 @@ jobs:
 
       - name: Upload plan
         if: github.event_name == 'push' || inputs.operation == 'apply'
+main
         uses: actions/upload-artifact@v4
         with:
           name: tfplan
           path: environments/dev/tfplan
-          retention-days: 1
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
 
       - name: Upload destroy plan
         if: inputs.operation == 'destroy'
@@ -137,29 +184,45 @@ jobs:
 
   apply:
     name: Terraform Apply
+
     needs: plan
+feature/auto-apply
+
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+
+
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'))
+ main
     runs-on: ubuntu-latest
     timeout-minutes: 120
+
     environment: dev
+
     defaults:
       run:
         working-directory: environments/dev
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: aws-actions/configure-aws-credentials@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.12.2
           terraform_wrapper: false
 
-      - name: Init
+      - name: Terraform Init
         run: |
+          test -n "$STATE_BUCKET"
+          test -n "$TF_VAR_region"
+
           terraform init \
             -backend-config="bucket=$STATE_BUCKET" \
             -backend-config="key=dev/terraform.tfstate" \
@@ -167,11 +230,24 @@ jobs:
             -backend-config="use_lockfile=true" \
             -backend-config="encrypt=true"
 
-      - name: Download plan
+      - name: Download Terraform Plan
         uses: actions/download-artifact@v4
         with:
           name: tfplan
           path: environments/dev
+
+feature/auto-apply
+      - name: Verify Terraform Plan
+        run: |
+          test -s tfplan
+          ls -lh tfplan
+
+      - name: Terraform Apply
+        run: |
+          terraform apply \
+            -lock-timeout=5m \
+            -no-color \
+            tfplan
 
       - name: Apply
         run: terraform apply -lock-timeout=5m -no-color tfplan
@@ -228,3 +304,4 @@ jobs:
 
       - name: Destroy
         run: terraform apply -lock-timeout=5m -no-color destroy.tfplan
+        main
