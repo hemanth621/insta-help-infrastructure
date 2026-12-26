@@ -33,9 +33,18 @@ module "eks" {
 
   access_entries = {
     venky = {
-      principal_arn     = "arn:aws:iam::125162420103:user/venky"
-      type              = "STANDARD"
-      kubernetes_groups = ["insta-help-observers"]
+      principal_arn = "arn:aws:iam::125162420103:user/venky"
+      type          = "STANDARD"
+
+      policy_associations = {
+        cluster_admin = {
+          policy_arn = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
+
+          access_scope = {
+            type = "cluster"
+          }
+        }
+      }
     }
   }
 

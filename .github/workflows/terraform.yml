@@ -18,12 +18,20 @@ on:
       operation:
         description: Terraform operation
         type: choice
+feature/auto-apply
         options:
           - plan
           - apply
           - destroy-plan
+
+        options: [plan, apply, destroy-plan, destroy]
+main
         default: plan
         required: true
+      confirm_destroy:
+        description: 'Type "destroy" to confirm (only for operation=destroy)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -52,9 +60,17 @@ jobs:
       run:
         working-directory: environments/dev
 
+feature/auto-apply
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check destroy confirmation
+        if: inputs.operation == 'destroy' && inputs.confirm_destroy != 'destroy'
+        run: |
+          echo "::error::Type 'destroy' in confirm_destroy"
+          exit 1
+main
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -86,6 +102,7 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
+feature/auto-apply
       - name: Terraform Plan
         if: inputs.operation != 'destroy-plan'
         run: |
@@ -107,6 +124,48 @@ jobs:
 
       - name: Upload Terraform Plan
         if: github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
+
+      - name: Plan
+        if: inputs.operation != 'destroy-plan' && inputs.operation != 'destroy'
+        run: terraform plan -lock-timeout=5m -no-color -out=tfplan
+
+      - uses: azure/setup-helm@v4
+        if: github.event_name == 'pull_request'
+        with:
+          version: v3.19.0
+
+      - name: Check verification script and render planned add-on values
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          bash -n verify-platform.sh
+          python3 - <<'PY'
+          import json, subprocess
+          plan = json.loads(subprocess.check_output(['terraform', 'show', '-json', 'tfplan']))
+          releases = {'secrets_csi', 'ascp', 'external_dns', 'argocd'}
+          checked = set()
+          for item in plan['planned_values']['root_module']['resources']:
+              if item['type'] != 'helm_release' or item['name'] not in releases:
+                  continue
+              v = item['values']
+              print('Rendering', v['chart'], v['version'], flush=True)
+              values, = v['values']
+              args = ['helm', 'template', v['name'], v['chart'], '--repo', v['repository'], '--version', v['version'], '--namespace', v['namespace'], '--kube-version', '1.32.0', '--values', '-']
+              subprocess.run(args, input=values, text=True, check=True, stdout=subprocess.DEVNULL)
+              checked.add(item['name'])
+          if plan['planned_values']['outputs']['platform_verification']['value']['dns'] is False:
+              releases.remove('external_dns')
+          if checked != releases:
+              raise SystemExit('Missing add-on renders: ' + str(releases - checked))
+          PY
+
+      - name: Destroy plan
+        if: inputs.operation == 'destroy-plan' || inputs.operation == 'destroy'
+        run: terraform plan -destroy -lock-timeout=5m -no-color -out=destroy.tfplan
+
+      - name: Upload plan
+        if: github.event_name == 'push' || inputs.operation == 'apply'
+main
         uses: actions/upload-artifact@v4
         with:
           name: tfplan
@@ -115,13 +174,25 @@ jobs:
           retention-days: 3
           overwrite: true
 
+      - name: Upload destroy plan
+        if: inputs.operation == 'destroy'
+        uses: actions/upload-artifact@v4
+        with:
+          name: destroy-tfplan
+          path: environments/dev/destroy.tfplan
+          retention-days: 1
+
   apply:
     name: Terraform Apply
 
     needs: plan
+feature/auto-apply
 
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'
 
+
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'apply'))
+ main
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -165,6 +236,7 @@ jobs:
           name: tfplan
           path: environments/dev
 
+feature/auto-apply
       - name: Verify Terraform Plan
         run: |
           test -s tfplan
@@ -176,3 +248,60 @@ jobs:
             -lock-timeout=5m \
             -no-color \
             tfplan
+
+      - name: Apply
+        run: terraform apply -lock-timeout=5m -no-color tfplan
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.32.9
+
+      - name: Verify EKS platform after apply
+        timeout-minutes: 20
+        run: bash verify-platform.sh
+
+  destroy:
+    name: Terraform Destroy
+    needs: plan
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'destroy' && inputs.confirm_destroy == 'destroy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: dev
+    defaults:
+      run:
+        working-directory: environments/dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.12.2
+          terraform_wrapper: false
+
+      - name: Init
+        run: |
+          terraform init \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="key=dev/terraform.tfstate" \
+            -backend-config="region=$TF_VAR_region" \
+            -backend-config="use_lockfile=true" \
+            -backend-config="encrypt=true"
+
+      - name: Download destroy plan
+        uses: actions/download-artifact@v4
+        with:
+          name: destroy-tfplan
+          path: environments/dev
+
+      - name: Destroy
+        run: terraform apply -lock-timeout=5m -no-color destroy.tfplan
+        main
